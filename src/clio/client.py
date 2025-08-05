@@ -10,9 +10,13 @@ import json
 import os
 import tempfile
 import shutil
+import atexit
+import threading
+from weakref import WeakKeyDictionary
 
 from .config import Config
 from .uploader import Uploader
+from .utils import mask_sensitive_data, mask_dict
 from .exceptions import (
     ClioError,
     ClioAuthError,
@@ -29,16 +33,34 @@ class ClioMonitor:
         api_key: str,
         base_url: str = "https://api.clio.dev",
         retry_attempts: int = 3,
-        raise_on_error: bool = False
+        raise_on_error: bool = False,
+        verify_ssl: bool = True
     ):
         self.config = Config(
             api_key=api_key,
             base_url=base_url,
             retry_attempts=retry_attempts,
-            raise_on_error=raise_on_error
+            raise_on_error=raise_on_error,
+            verify_ssl=verify_ssl
         )
         self.uploader = Uploader(self.config)
-        self._active_runs: Dict[str, Dict[str, Any]] = {}
+        # Use WeakKeyDictionary to auto-cleanup when context is garbage collected
+        self._active_runs = WeakKeyDictionary()
+        self._lock = threading.Lock()
+        self._temp_files = set()
+        
+        # Register cleanup on exit
+        atexit.register(self._cleanup_temp_files)
+    
+    def _cleanup_temp_files(self):
+        """Clean up temporary trace files on exit"""
+        for file_path in self._temp_files:
+            try:
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                    logger.debug(f"Cleaned up temporary file: {file_path}")
+            except Exception as e:
+                logger.warning(f"Failed to cleanup {file_path}: {e}")
     
     async def start_run(
         self,
@@ -50,7 +72,10 @@ class ClioMonitor:
         """Start monitoring a Playwright automation run"""
         try:
             # Create run via API
-            async with httpx.AsyncClient(timeout=self.config.timeout) as client:
+            async with httpx.AsyncClient(
+                timeout=self.config.timeout,
+                verify=self.config.verify_ssl
+            ) as client:
                 response = await client.post(
                     f"{self.config.base_url}/api/sdk/runs/create",
                     headers=self.config.headers,
@@ -66,20 +91,25 @@ class ClioMonitor:
                 elif response.status_code == 401:
                     raise ClioAuthError("Invalid API key")
                 elif response.status_code != 200:
-                    raise ClioError(f"Failed to create run: {response.text}")
+                    error_msg = mask_sensitive_data(response.text)
+                    raise ClioError(f"Failed to create run: {error_msg}")
                 
                 run_data = response.json()
                 run_id = run_data["id"]
             
             # Get upload URLs
-            async with httpx.AsyncClient(timeout=self.config.timeout) as client:
+            async with httpx.AsyncClient(
+                timeout=self.config.timeout,
+                verify=self.config.verify_ssl
+            ) as client:
                 response = await client.get(
                     f"{self.config.base_url}/api/sdk/runs/{run_id}/upload-urls",
                     headers=self.config.headers
                 )
                 
                 if response.status_code != 200:
-                    raise ClioError(f"Failed to get upload URLs: {response.text}")
+                    error_msg = mask_sensitive_data(response.text)
+                    raise ClioError(f"Failed to get upload URLs: {error_msg}")
                 
                 upload_data = response.json()
             
@@ -104,35 +134,54 @@ class ClioMonitor:
                     else:
                         logger.info(f"🔍 No video directory found in recordVideo: {record_video}")
             
-            # Store run info
-            self._active_runs[id(context)] = {
-                "run_id": run_id,
-                "video_upload_url": upload_data["video_upload_url"],
-                "trace_upload_url": upload_data["trace_upload_url"],
-                "video_s3_key": upload_data["video_s3_key"],
-                "trace_s3_key": upload_data["trace_s3_key"],
-                "video_dir": video_dir,  # Store the video directory path
-                "trace_enabled": True  # Track that we enabled tracing
-            }
+            # Store run info with thread safety
+            with self._lock:
+                # Check if context already has a monitor
+                if hasattr(context, '_clio_monitor_patched'):
+                    logger.warning("Context already has a Clio monitor attached, skipping")
+                    return
+                
+                self._active_runs[context] = {
+                    "run_id": run_id,
+                    "video_upload_url": upload_data["video_upload_url"],
+                    "trace_upload_url": upload_data["trace_upload_url"],
+                    "video_s3_key": upload_data["video_s3_key"],
+                    "trace_s3_key": upload_data["trace_s3_key"],
+                    "video_dir": video_dir,  # Store the video directory path
+                    "trace_enabled": True  # Track that we enabled tracing
+                }
+                
+                # Mark context as patched
+                context._clio_monitor_patched = True
             
             # Set up context close handler
             original_close = context.close
             
             async def close_with_upload():
-                logger.info(f"🚀 close_with_upload called for context {id(context)}")
+                logger.info(f"🚀 close_with_upload called for context")
                 upload_attempted = False
+                trace_path = None
                 try:
                     # Stop tracing and save trace file before closing context
-                    if id(context) in self._active_runs and self._active_runs[id(context)].get("trace_enabled"):
+                    with self._lock:
+                        run_info = self._active_runs.get(context)
+                    
+                    if run_info and run_info.get("trace_enabled"):
                         try:
                             logger.info(f"📊 Stopping trace and saving trace file...")
-                            trace_path = f"./traces/trace_{self._active_runs[id(context)]['run_id']}.zip"
+                            # Use temp directory for trace files
+                            trace_dir = tempfile.gettempdir()
+                            trace_path = os.path.join(trace_dir, f"clio_trace_{run_info['run_id']}.zip")
                             await context.tracing.stop(path=trace_path)
-                            logger.info(f"📊 Trace saved to {trace_path}")
-                            # Store trace path for upload
-                            self._active_runs[id(context)]["trace_path"] = trace_path
+                            logger.info(f"📊 Trace saved to {mask_sensitive_data(trace_path)}")
+                            
+                            # Store trace path for upload and cleanup
+                            with self._lock:
+                                if context in self._active_runs:
+                                    self._active_runs[context]["trace_path"] = trace_path
+                                self._temp_files.add(trace_path)
                         except Exception as trace_error:
-                            logger.warning(f"⚠️ Failed to save trace: {trace_error}")
+                            logger.warning(f"⚠️ Failed to save trace: {mask_sensitive_data(str(trace_error))}")
                             
                     # Try to call original close first, but don't fail if it's already closed
                     logger.info(f"📝 Calling original context.close()")
@@ -149,7 +198,7 @@ class ClioMonitor:
                     logger.info(f"✅ Upload handler completed")
                     
                 except Exception as e:
-                    logger.error(f"❌ Error in close_with_upload: {e}", exc_info=True)
+                    logger.error(f"❌ Error in close_with_upload: {mask_sensitive_data(str(e))}", exc_info=False)
                     # Always attempt upload even if there was an error
                     if not upload_attempted:
                         try:
@@ -157,34 +206,53 @@ class ClioMonitor:
                             await self._handle_upload(context)
                             logger.info(f"✅ Upload completed despite error")
                         except Exception as upload_error:
-                            logger.error(f"❌ Upload also failed: {upload_error}")
+                            logger.error(f"❌ Upload also failed: {mask_sensitive_data(str(upload_error))}")
                     
                     if self.config.raise_on_error:
                         raise
                 finally:
-                    # Clean up
-                    logger.info(f"🧹 Cleaning up context {id(context)}")
-                    if id(context) in self._active_runs:
-                        del self._active_runs[id(context)]
+                    # Clean up resources
+                    logger.info(f"🧹 Cleaning up context")
+                    with self._lock:
+                        if context in self._active_runs:
+                            run_info = self._active_runs.get(context, {})
+                            # Clean up trace file if upload succeeded
+                            trace_path = run_info.get("trace_path")
+                            if trace_path and os.path.exists(trace_path):
+                                try:
+                                    os.remove(trace_path)
+                                    self._temp_files.discard(trace_path)
+                                    logger.debug(f"Cleaned up trace file: {mask_sensitive_data(trace_path)}")
+                                except Exception as e:
+                                    logger.warning(f"Failed to cleanup trace: {e}")
+                            
+                            del self._active_runs[context]
             
             context.close = close_with_upload
             
-            logger.info(f"Started monitoring run {run_id} for {automation_name}")
+            logger.info(f"Started monitoring run {mask_sensitive_data(run_id)} for {automation_name}")
             
         except Exception as e:
-            logger.error(f"Failed to start run: {e}")
+            logger.error(f"Failed to start run: {mask_sensitive_data(str(e))}")
+            # Clean up on failure
+            with self._lock:
+                if context in self._active_runs:
+                    del self._active_runs[context]
+                if hasattr(context, '_clio_monitor_patched'):
+                    delattr(context, '_clio_monitor_patched')
             if self.config.raise_on_error:
                 raise
     
     async def _handle_upload(self, context):
         """Handle uploading video and trace files after context closes"""
-        logger.info(f"🚀 _handle_upload called for context {id(context)}")
-        context_id = id(context)
-        if context_id not in self._active_runs:
-            logger.warning(f"⚠️ Context {context_id} not found in active runs")
-            return
+        logger.info(f"🚀 _handle_upload called for context")
         
-        run_info = self._active_runs[context_id]
+        with self._lock:
+            run_info = self._active_runs.get(context)
+        
+        if not run_info:
+            logger.warning(f"⚠️ Context not found in active runs")
+            return
         
         try:
             # Find video file using stored video directory
@@ -226,7 +294,10 @@ class ClioMonitor:
             
             # Mark upload as complete
             if video_success or trace_success:
-                async with httpx.AsyncClient(timeout=self.config.timeout) as client:
+                async with httpx.AsyncClient(
+                    timeout=self.config.timeout,
+                    verify=self.config.verify_ssl
+                ) as client:
                     response = await client.post(
                         f"{self.config.base_url}/api/sdk/runs/{run_info['run_id']}/complete",
                         headers=self.config.headers,
@@ -237,11 +308,13 @@ class ClioMonitor:
                     )
                     
                     if response.status_code == 200:
-                        logger.info(f"Successfully uploaded files for run {run_info['run_id']}")
+                        logger.info(f"Successfully uploaded files for run {mask_sensitive_data(run_info['run_id'])}")
                     else:
-                        logger.error(f"Failed to mark upload complete: {response.text}")
+                        error_msg = mask_sensitive_data(response.text)
+                        logger.error(f"Failed to mark upload complete: {error_msg}")
             
         except Exception as e:
-            logger.error(f"Failed to handle upload: {e}")
+            error_msg = mask_sensitive_data(str(e))
+            logger.error(f"Failed to handle upload: {error_msg}")
             if self.config.raise_on_error:
-                raise ClioUploadError(f"Upload failed: {e}")
+                raise ClioUploadError(f"Upload failed: {error_msg}")
