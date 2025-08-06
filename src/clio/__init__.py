@@ -7,5 +7,5 @@ Simple SDK for monitoring Playwright test executions with automatic video and tr
 from .client import ClioMonitor
 from .exceptions import ClioError, ClioAuthError, ClioUploadError
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"
 __all__ = ["ClioMonitor", "ClioError", "ClioAuthError", "ClioUploadError"]

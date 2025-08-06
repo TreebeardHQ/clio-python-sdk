@@ -1,11 +1,11 @@
 [project]
-name = "clio"
-version = "0.1.0"
+name = "clio_monitoring"
+version = "0.1.2"
 description = "Playwright automation monitoring SDK"
 readme = "README.md"
 requires-python = ">=3.8"
 authors = [
-    { name = "Clio Team", email = "team@clio.dev" }
+    { name = "Clio Team", email = "info@treebeardhq.com" }
 ]
 keywords = ["playwright", "automation", "monitoring", "testing"]
 classifiers = [
@@ -23,12 +23,13 @@ classifiers = [
 dependencies = [
     "httpx>=0.26.0",
     "playwright>=1.40.0",
+    "pylance>=0.10.15",
     "typing-extensions>=4.0.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/clio/clio-sdk"
-Documentation = "https://docs.clio.dev"
+Homepage = "https://docs.cliomonitoring.com"
+Documentation = "https://docs.cliomonitoring.com"
 
 [build-system]
 requires = ["hatchling"]

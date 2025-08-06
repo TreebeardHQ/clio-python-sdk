@@ -2,7 +2,6 @@
 
 import asyncio
 import httpx
-import logging
 from pathlib import Path
 from typing import Optional, Dict, Any
 from contextlib import asynccontextmanager
@@ -17,6 +16,7 @@ from weakref import WeakKeyDictionary
 from .config import Config
 from .uploader import Uploader
 from .utils import mask_sensitive_data, mask_dict
+from .logger import get_logger, configure_logging
 from .exceptions import (
     ClioError,
     ClioAuthError,
@@ -24,7 +24,7 @@ from .exceptions import (
     ClioRateLimitError
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger("client")
 
 
 class ClioMonitor:
@@ -34,14 +34,19 @@ class ClioMonitor:
         base_url: str = "https://api.clio.dev",
         retry_attempts: int = 3,
         raise_on_error: bool = False,
-        verify_ssl: bool = True
+        verify_ssl: bool = True,
+        debug: bool = False
     ):
+        # Configure logging level based on debug flag
+        configure_logging(debug)
+        
         self.config = Config(
             api_key=api_key,
             base_url=base_url,
             retry_attempts=retry_attempts,
             raise_on_error=raise_on_error,
-            verify_ssl=verify_ssl
+            verify_ssl=verify_ssl,
+            debug=debug
         )
         self.uploader = Uploader(self.config)
         # Use WeakKeyDictionary to auto-cleanup when context is garbage collected
