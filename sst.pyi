@@ -6,6 +6,9 @@ class Resource:
     class App:
         name: str
         stage: str
+    class ClioDocs:
+        type: str
+        url: str
     class ClioFrontend:
         type: str
         url: str
